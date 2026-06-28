@@ -1,0 +1,22 @@
+# Python Caches and Bytecode
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Environments and Virtual Envs
+venv/
+ENV/
+env/
+.env
+.venv
+
+# Output data / generated submissions
+submission.csv
+*.log
+
+# Jupyter client runtime files
+.jupyter/
+ports.json
