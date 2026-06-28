@@ -9,9 +9,8 @@ class CFG:
     # Prompts & Guidelines
     # -------------------------------------------------------------------------
     
-    # The system prompt instructs the language model on how to tackle math Olympiad problems.
-    # It outlines a multi-stage approach (Understand, Explore, Plan, Execute, Verify)
-    # and constrains the output formatting to ease final answer extraction.
+    # Injected as the SYSTEM turn. Tells the model its role, reasoning strategy,
+    # and the required output format (non-negative integer inside \boxed{}).
     system_prompt = (
         'You are an elite mathematical problem solver with expertise at the International '
         'Mathematical Olympiad (IMO) level. Your goal is to find the correct answer through '
@@ -49,9 +48,8 @@ class CFG:
         'is as important as the final answer.'
     )
     
-    # Prompt explaining how the solver should use Python code execution.
-    # Code should serve to verify math, do complex arithmetic, or solve systems of equations,
-    # rather than acting as a complete black-box replacement for logical reasoning.
+    # Injected as the tool description. Guides the model on when and how to
+    # use the Python sandbox (AIMO3Tool) during its reasoning process.
     tool_prompt = (
         'Use this tool to execute Python code for:\n'
         '- Complex calculations that would be error-prone by hand\n'
@@ -67,8 +65,8 @@ class CFG:
         'Explain what you\'re computing and why before running code.'
     )
     
-    # Preference prompt outlining the primary math libraries preloaded in the sandbox
-    # and recommendations on when to use each (Sympy for symbols, Numpy for matrices, etc.)
+    # Appended to every user problem to remind the model which libraries are available
+    # and how to use them effectively.
     preference_prompt = (
         'You have access to `math`, `numpy`, and `sympy` for:\n\n'
         
@@ -119,7 +117,7 @@ class CFG:
     sandbox_timeout = 3           # Default code block execution timeout inside sandbox
 
     # -------------------------------------------------------------------------
-    # Search and Resource Limits
+    # Generation & Concurrency limits
     # -------------------------------------------------------------------------
     stream_interval = 200         # Interval for streaming token checks
     context_tokens = 65536        # Max model context length (64k tokens)
@@ -128,14 +126,20 @@ class CFG:
     top_logprobs = 5              # Number of logprobs to retrieve
     batch_size = 256              # Token processing batch size
     early_stop = 4                # Early stopping criterion for loops
-    attempts = 8                  # Number of fallback solving attempts
-    workers = 16                  # Number of concurrent runner threads
-    turns = 128                   # Maximum dialog turns between agent and code sandbox
+    attempts = 8                  # Number of parallel MCTS beam searches per problem
+    workers = 16                  # Number of warm Jupyter kernel sandboxes in pool
+    turns = 128                   # Maximum reasoning depth (turns) per MCTS search
     seed = 42                     # Random seed for reproducibility
+
+    # -------------------------------------------------------------------------
+    # MCTS Beam Search Parameters
+    # -------------------------------------------------------------------------
+    mcts_beam_width = 3           # Active hypotheses kept alive at each step
+    mcts_branch_factor = 2        # Candidate expansions generated per beam node
 
     # -------------------------------------------------------------------------
     # Inference Hyperparameters
     # -------------------------------------------------------------------------
     gpu_memory_utilization = 0.96 # GPU VRAM fraction to allocate
-    temperature = 0.7             # Creativity parameter for responses
+    temperature = 1.0             # Creativity parameter for responses
     min_p = 0.02                  # Minimum cumulative probability threshold for sampling

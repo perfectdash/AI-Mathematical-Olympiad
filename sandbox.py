@@ -1,8 +1,8 @@
 """
 Stateful Python execution sandbox for the mathematical agent solver.
 Spawns and manages an isolated background Jupyter kernel via KernelManager.
-Handles standard output/error capture, execution timeouts, error traceback cleanups, 
-and imports default mathematics libraries during startup.
+Handles standard output/error capture, execution timeouts, error traceback cleanups,
+re-imports default mathematics libraries during startup, and clears namespaces between runs.
 """
 
 import os
@@ -12,6 +12,7 @@ import time
 import queue
 import threading
 import logging
+import contextlib
 from typing import Optional
 from jupyter_client import KernelManager
 
@@ -58,7 +59,6 @@ class AIMO3Sandbox:
         env['PYTHONWARNINGS'] = 'ignore'
         env['MPLBACKEND'] = 'Agg'  # Non-interactive plotting backend (headless)
 
-        # Corrected bug: changed `kernelManager()` to `KernelManager()`
         self._km = KernelManager()
         self._km.shell_port = ports[0]
         self._km.iopub_port = ports[1]
@@ -76,20 +76,20 @@ class AIMO3Sandbox:
         
         # Wait until the kernel indicates it's ready to handle messages
         # Use a generous 30s startup timeout so that low execution timeouts
-        # don't trigger startup failures on slower machines.
+        # don't trigger connection failures on slower machines.
         self._client.wait_for_ready(timeout=30.0)
         self._owns_kernel = True
         logger.info("Jupyter kernel successfully started and channels connected.")
 
         # Pre-import core mathematical libraries into the stateful session namespace
         self.execute(
-            'import math',
-            'import numpy as np',
-            'import sympy as sp',
-            'import itertools',
-            'import collections',
-            'import mpmath',
-            'mpmath.mp.dps = 64'  # High precision decimal place accuracy
+            'import math\n'
+            'import numpy as np\n'
+            'import sympy as sp\n'
+            'import itertools\n'
+            'import collections\n'
+            'import mpmath\n'
+            'mpmath.mp.dps = 64\n'
         )
 
     def _format_error(self, traceback: list[str]) -> str:
@@ -107,20 +107,19 @@ class AIMO3Sandbox:
             clean_lines.append(clean_frame)
         return ''.join(clean_lines)
 
-    def execute(self, *code_lines: str, timeout: Optional[float] = None) -> str:
+    def execute(self, code: str, timeout: Optional[float] = None) -> str:
         """
         Executes a block of Python code in the sandbox and returns its output.
         
         Args:
-            *code_lines (str): One or more lines of Python code to run.
+            code (str): Python source code to run.
             timeout (float, optional): Custom timeout for this execution. Defaults to _default_timeout.
             
         Returns:
             str: Consolidated output (stdout + final evaluation result + stderr or error trace).
         """
-        code = "\n".join(code_lines) if code_lines else ""
         client = self._client
-        effective_timeout = timeout if timeout is not None else self._default_timeout
+        effective_timeout = timeout or self._default_timeout
 
         # Send execute request message to shell channel
         msg_id = client.execute(
@@ -132,9 +131,6 @@ class AIMO3Sandbox:
 
         stdout_parts = []
         stderr_parts = []
-        result_parts = []
-        error_msg = None
-
         start_time = time.time()
 
         # Poll iopub channel messages until kernel returns to idle status
@@ -157,60 +153,71 @@ class AIMO3Sandbox:
             if msg.get('parent_header', {}).get('msg_id') != msg_id:
                 continue
 
-            msg_type = msg.get('header', {}).get('msg_type')
+            msg_type = msg.get('msg_type') or msg.get('header', {}).get('msg_type')
             content = msg.get('content', {})
 
-            if msg_type == 'status':
-                if content.get('execution_state') == 'idle':
-                    break
-            elif msg_type == 'stream':
+            if msg_type == 'stream':
                 name = content.get('name')
                 text = content.get('text')
                 if name == 'stdout':
                     stdout_parts.append(text)
-                elif name == 'stderr':
+                else:
                     stderr_parts.append(text)
-            elif msg_type == 'execute_result':
-                data = content.get('data', {})
-                text_result = data.get('text/plain', '')
-                result_parts.append(text_result)
             elif msg_type == 'error':
                 traceback = content.get('traceback', [])
-                error_msg = self._format_error(traceback)
+                stderr_parts.append(self._format_error(traceback))
+            elif msg_type in {'execute_result', 'display_data'}:
+                data = content.get('data', {})
+                text = data.get('text/plain')
+                if text:
+                    stdout_parts.append(text if text.endswith('\n') else f'{text}\n')
+            elif msg_type == 'status':
+                if content.get('execution_state') == 'idle':
+                    break
 
-        # If a syntax error or runtime error occurred, prioritize returning it
-        if error_msg:
-            return f"[ERROR]\n{error_msg}"
+        stdout = "".join(stdout_parts)
+        stderr = "".join(stderr_parts)
 
-        # Combine output buffers
-        output = "".join(stdout_parts)
-        if result_parts:
-            if output:
-                output += "\n"
-            output += "\n".join(result_parts)
-            
-        if stderr_parts:
-            if output:
-                output += "\n"
-            output += "[STDERR]\n" + "".join(stderr_parts)
+        if stderr:
+            return f"{stdout.rstrip()}\n{stderr}" if stdout else stderr
 
-        return output
+        return stdout if stdout.strip() else '[WARN] No output. Use print() to see results.'
 
     def close(self):
         """Clean up and shutdown the Jupyter kernel subprocess."""
         if self._owns_kernel:
-            try:
+            with contextlib.suppress(Exception):
                 if self._client is not None:
                     self._client.stop_channels()
+            
+            with contextlib.suppress(Exception):
                 if self._km is not None:
                     self._km.shutdown_kernel(now=True)
-                logger.info("Jupyter kernel successfully shut down.")
-            except Exception as e:
-                logger.error(f"Error shutting down Jupyter kernel: {e}")
-            finally:
-                self._owns_kernel = False
-                self._client = None
-                self._km = None
+            
+            with contextlib.suppress(Exception):
+                if self._km is not None:
+                    self._km.cleanup_resources()
+            
+            self._owns_kernel = False
+            self._client = None
+            self._km = None
+            logger.info("Jupyter kernel sandbox successfully shut down.")
+
+    def reset(self):
+        """
+        Clears the kernel namespace between math problems.
+        Runs %reset -f to clear variables, then restores math library pre-imports.
+        """
+        self.execute(
+            '%reset -f\n'
+            'import math\n'
+            'import numpy as np\n'
+            'import sympy as sp\n'
+            'import itertools\n'
+            'import collections\n'
+            'import mpmath\n'
+            'mpmath.mp.dps = 64\n'
+        )
 
     def __del__(self):
         """Destructor ensures we don't leave orphaned kernel processes running."""

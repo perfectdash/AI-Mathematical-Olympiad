@@ -1,53 +1,61 @@
-# AIMO-3 Stateful Math Solver Framework
+# AIMO-3 Stateful Math Solver Framework (with MCTS & Entropy-Weighted Voting)
 
-An elite agentic mathematical solver designed for the **AI Mathematical Olympiad (AIMO) Progress Prize 3** competition. 
+An elite agentic mathematical solver designed for the **AI Mathematical Olympiad (AIMO) Progress Prize 3** competition.
 
 > [!IMPORTANT]
 > ### 🏆 Competition Results & Performance
 > * **Solved 44 out of 50** International Mathematical Olympiad (IMO) level problems.
 > * Ranked **Global #7** in the preliminary leaderboard standings of the Kaggle competition.
 
-This repository structures and refines a mathematical solver pipeline that interacts with a large language model (LLM) and a **stateful Jupyter code execution sandbox**. When the agent encounters a complex problem, it writes Python code to compute numerical answers, verify equations symbolically, or search for modular patterns. The code executes in the sandbox, and stdout/stderr results are fed back into the model's dialog context to shape its final reasoning.
+This repository implements a state-of-the-art agentic solver that utilizes **Monte Carlo Tree Search (MCTS) beam searches**, guided by **token-level Shannon entropy confidence scoring**, and backed by a **persistent pool of warm Jupyter kernel sandboxes**. When the model faces a problem, it evaluates multiple branching reasoning paths in parallel, executes generated Python code inside stateful sandboxes, refines its search based on log-probability entropy signals, and performs consensus voting to determine the final boxed answer.
 
 ---
 
 ## 🌟 Architecture Overview
 
-The framework consists of five main modules interacting with the LLM API and background Jupyter kernels:
+The system features concurrent generation, tree pruning, stateful code execution, and process lifecycle management:
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Server as Entrypoint / Server (server.py)
-    participant Solver as Agent Solver (solver.py)
-    participant Template as Prompt Template (template.py)
-    participant Sandbox as Jupyter Sandbox (sandbox.py)
-    participant LLM as OpenAI-Compatible API
+    participant Server as Entrypoint (server.py)
+    participant Solver as MCTS Solver (solver.py)
+    participant KernelPool as Jupyter Kernel Pool
+    participant LLM as Background vLLM Subprocess
 
+    Note over Solver: Initialisation (performed once)
+    Solver->>Solver: Pre-load model weights to RAM cache
+    Solver->>LLM: Spawn vLLM server with --enable-prefix-caching
+    Solver->>KernelPool: Spawn & warm up 16 persistent Jupyter kernels
+    
     Server->>Solver: solve_problem(question)
     activate Solver
-    Solver->>Sandbox: Initialize AIMO3Sandbox()
-    activate Sandbox
-    Sandbox-->>Solver: Jupyter Kernel Ready
-    deactivate Sandbox
-
-    Solver->>Template: apply_chat_template(system_prompt, question)
-    Template-->>Solver: Formatted Messages List
-
-    loop Multi-turn Dialogue (up to CFG.turns)
-        Solver->>LLM: chat.completions.create(messages)
-        LLM-->>Solver: Assistant Response (Text + Python code block)
-        
-        alt Contains Python code block (```python ... ```)
-            Solver->>Sandbox: execute(python_code)
-            activate Sandbox
-            Sandbox-->>Solver: stdout / stderr / value results
-            deactivate Sandbox
-            Solver->>Solver: Append execution results as USER/TOOL message
-        else Contains Final Answer (boxed latex: \boxed{X})
-            Solver-->>Server: Return parsed integer (0-99999)
+    Solver->>Solver: Calculate per-problem time budget
+    
+    Note over Solver: MCTS Search Tree Expansion (attempts = 8)
+    loop Parallel MCTS Attempt
+        Solver->>KernelPool: Lease warm Jupyter kernel
+        loop Depth turn (up to turns = 128)
+            Note over Solver: Branching factor = 2, beam_width = 3
+            Solver->>LLM: completions.create(prompt, logprobs) with seeds
+            LLM-->>Solver: Diverse completion text + token log-probabilities
+            Solver->>Solver: Calculate token Shannon entropy for each branch
+            
+            alt Model requests code execution
+                Solver->>KernelPool: execute(python_code)
+                KernelPool-->>Solver: stdout / stderr / repr returns
+                Solver->>Solver: Feed sandbox observations back to prompt
+            end
+            
+            Note over Solver: Score and prune branches by negative mean entropy
+            Note over Solver: Harvest terminal nodes (boxed answers)
         end
+        Solver->>KernelPool: Reset kernel namespace (%reset -f) and return
     end
+    
+    Solver->>Solver: Apply early-stop checks across attempts
+    Solver->>Solver: Select answer using entropy-weighted voting
+    Solver-->>Server: Return final integer answer (0-99999)
     deactivate Solver
 ```
 
@@ -55,121 +63,73 @@ sequenceDiagram
 
 ## 📁 Repository Structure
 
-*   [`config.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/config.py): Centralized storage for mathematical solver prompts, model configs, search counts, and process timeouts.
-*   [`sandbox.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/sandbox.py): Lifecycle manager for the isolated background Jupyter kernel. Spawns and manages ZeroMQ ports, executing code blockingly and returning clean outputs.
-*   [`template.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/template.py): Logic for building system and user chat prompts. Implements robust python fallback mocks to simulate proprietary Kaggle `openai_harmony` libraries.
-*   [`solver.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/solver.py): Driving agentic loop. Scans model output, extracts code blocks, queries sandbox, feeds outputs, and extracts final `\boxed{}` integer answers.
-*   [`server.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/server.py): Standard evaluation prediction wrapper. Runs on Kaggle's evaluation pipeline or defaults to a local CLI tool to read custom CSV data offline.
-*   [`requirements.txt`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/requirements.txt): Python dependencies needed for local development.
+*   [`config.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/config.py): Stores prompt templates, model configurations, timing budgets, MCTS beam limits (`beam_width = 3`, `branch_factor = 2`), and token generation thresholds.
+*   [`sandbox.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/sandbox.py): Spawns and manages isolated background Jupyter processes via ZeroMQ ports. Implements `.reset()` to wipe variables using `%reset -f` between attempts without restarting processes.
+*   [`template.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/template.py): Logic for building system and user chat prompts. Implements robust python mock wrappers (`MockHarmonyEncoder`, `Conversation`, `Message`) so that developers can run the MCTS loops locally without proprietary Kaggle packages.
+*   [`solver.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/solver.py): Core MCTS solver. Handles model weight preloading, starting/monitoring the vLLM subprocess, leasing kernels, running token-entropy guided tree searches, and calculating weighted votes.
+*   [`server.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/server.py): Prediction entrypoint. Features clean resource disposal via `atexit` daemon hooks.
+*   [`requirements.txt`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/requirements.txt): Declares dependencies for local execution.
 *   [`tests/`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/tests/):
-    *   [`test_sandbox.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/tests/test_sandbox.py): Verifies sandbox startup, imports, error parsing, and code interrupts.
-    *   [`test_solver.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/tests/test_solver.py): Unit tests for answer parser formatting and a mocked multi-turn agent execution run.
+    *   [`test_sandbox.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/tests/test_sandbox.py): Unit tests for sandbox initialization, execution, timeout interrupts, and `%reset -f` variable wiping.
+    *   [`test_solver.py`](file:///c:/Users/hp/AI%20Mathematical%20Olympiad/tests/test_solver.py): Unit tests for LaTeX answer extraction and a mocked MCTS branching search.
 
 ---
 
-## 🛠️ Beginner's Setup Guide
+## 🚀 Advanced Features Explained
 
-This guide will walk you through setting up this project on your local computer from scratch.
+### 1. MCTS Beam Search & Token-Level Entropy
+Standard linear solvers follow one reasoning path. If the model makes a mistake or becomes confused, it commits to the error. 
+Our MCTS solver branches at each step (`branch_factor = 2`), scoring continuations by token-level Shannon entropy:
+$$\text{Entropy } H = -\sum p_i \log_2(p_i)$$
+Lower entropy indicates higher model confidence. The solver keeps only the top `mcts_beam_width = 3` most confident branches at each depth, abandoning dead ends early.
 
-### Prerequisites
+### 2. vLLM Prefix Caching Optimization
+Branching a search tree typically requires sending multiple prompts to the LLM. In traditional engines, this triggers redundant Key-Value (KV) cache recomputations for the shared prefix (the parent conversation history). 
+By starting vLLM with `--enable-prefix-caching`, sibling branches reuse parent KV cache states, reducing GPU processing cost to nearly zero for search branching.
 
-Make sure you have **Python 3.10 or higher** installed on your system. You can check this by running:
+### 3. Entropy-Weighted Consensus Voting
+Once MCTS attempts are complete, answers are aggregated. Instead of a simple majority vote, attempts are weighted inversely by their representative node's mean entropy:
+$$\text{Weight} = \frac{1.0}{\max(\text{Entropy}, \epsilon)}$$
+Attempts where the model reasoned confidently receive exponentially higher vote weights, suppressing votes from low-confidence hallucinated runs.
+
+### 4. Warm Sandbox Recycling
+Starting a Jupyter kernel takes several seconds. To solve 50 problems within the competition time limits, the solver creates a thread-safe queue of 16 warmed kernels at startup. 
+When an MCTS attempt is initiated, it leases a kernel, resets its variable scope between calculations using `%reset -f` (which keeps Warm libraries pre-loaded), and returns it back to the pool instantly.
+
+---
+
+## 🛠️ Setup & Local CLI Run
+
+### Setup Instructions
 ```bash
-python --version
-```
-
-### 1. Clone & Set Up a Virtual Environment
-Isolating dependencies ensures the sandbox client does not interfere with other Python libraries.
-```powershell
-# Open terminal in workspace directory and create virtual environment
+# 1. Spin up a virtual environment
 python -m venv venv
-
-# Activate the virtual environment
 # On Windows:
 .\venv\Scripts\activate
 # On macOS/Linux:
 source venv/bin/activate
-```
 
-### 2. Install Dependencies
-Install all required libraries, including the Jupyter Client and kernel execution tools:
-```powershell
+# 2. Install requirements
 pip install -r requirements.txt
-```
 
-### 3. Register the Jupyter Python Kernel
-The execution sandbox needs to run code inside a Jupyter interpreter. Install the Python kernel into your local Jupyter directory:
-```powershell
+# 3. Register the python3 kernel spec
 python -m ipykernel install --user --name=python3
 ```
 
-### 4. Configure LLM API Keys
-The system can connect to any OpenAI-compatible API endpoint (e.g. OpenAI GPT models, local Ollama, vLLM, or DeepSeek API). Set the endpoint environment variables in your console:
-
-```powershell
-# Windows PowerShell
-$env:OPENAI_API_KEY="your-api-key-here"
-$env:OPENAI_BASE_URL="https://api.openai.com/v1" # Or local base url like http://localhost:11434/v1 for Ollama
-
-# macOS/Linux Bash
-export OPENAI_API_KEY="your-api-key-here"
-export OPENAI_BASE_URL="https://api.openai.com/v1"
-```
-
----
-
-## 🔍 Deep Dive: How the Sandbox Works
-
-A traditional Python execution sandbox runs code using `exec()` or `eval()`. However, these are **stateless**; variables created in one cell do not carry over to the next.
-
-Our `AIMO3Sandbox` uses the **Jupyter Client API** to maintain a persistent Python runtime session:
-
-1.  **ZeroMQ Channels**: The sandbox allocates 5 sockets to communicate with the kernel process:
-    *   `shell_port`: Send commands and receive status returns.
-    *   `iopub_port`: Stream stdout, stderr logs, and evaluation results.
-    *   `stdin_port`: Capture keyboard input (disabled in our sandbox for security).
-    *   `hb_port`: Heartbeat channel ensuring the kernel is still alive.
-    *   `control_port`: Send high-priority commands like kernel interrupts.
-2.  **Pre-Imports**: On startup, the sandbox preloads standard math libraries:
-    *   `sp` (`sympy`) for symbolic equation solving (e.g., solving quadratic equations).
-    *   `np` (`numpy`) for high-speed numerical array calculations.
-    *   `mpmath` for running decimal arithmetic up to 64 decimal places (prevents float rounding errors).
-    *   `itertools`, `collections`, and `math` for standard logic.
-3.  **Timeout Limits**: If the LLM generates an infinite loop (e.g. `while True:`), a timer interrupts the kernel execution via `self._km.interrupt_kernel()` and resumes solving safely.
-
----
-
-## 🛠️ Resolved Notebook Bugs & Enhancements
-
-To make this project robust and beginner-friendly, we corrected several bugs and limitations from the original competition notebook:
-
-1.  **Resolved the `kernelManager` Typo**:
-    *   *Original*: `self._km = kernelManager()`
-    *   *Correction*: Capitalized to `KernelManager()`. The original code failed with a `NameError` since `kernelManager` was not defined in the module context.
-2.  **Completed the Truncated Message Loop**:
-    *   *Original*: The code in the notebook cut off abruptly mid-loop at `if msg.get('p')`.
-    *   *Correction*: We reconstructed a robust iopub message poller that checks `parent_header` IDs to isolate concurrent run commands and returns unified stdout/stderr values.
-3.  **Introduced Local Mock Fallbacks**:
-    *   *Original*: Heavily dependent on proprietary Kaggle packages `openai_harmony` and `kaggle_evaluation`.
-    *   *Correction*: Implemented mock structures in `template.py` and `server.py` that allow the code to run offline. If the libraries are missing, it defaults to standard OpenAI dictionaries and launches a Local CLI solver.
-4.  **Garbage Collection Management**:
-    *   Memory limits are strict in Olympiad environments. The server implements `gc.disable()` during critical solver runs to prevent latency stutters and runs manual garbage sweeps (`gc.collect()`) between questions.
-
----
-
-## 🚀 Running the Project
-
-### Running Automated Tests
-Run unit tests with `pytest` to verify the sandbox, regex parsers, and mock solver agent:
-```powershell
+### Running Tests
+To run unit tests asserting mock loops, sandbox timeouts, and namespace resets:
+```bash
 python -m pytest tests/ -v
 ```
 
-### Running the Local CLI Solver
-To solve questions or run local CSV tests:
-```powershell
+### Run Local CLI Solver
+```bash
+# Configure standard OpenAI or local API keys
+# On Windows:
+$env:OPENAI_API_KEY="your-api-key"
+$env:OPENAI_BASE_URL="https://api.openai.com/v1" # Or local server like http://localhost:11434/v1 for Ollama
+
+# Run the solver
 python server.py
 ```
-Choose `Option 1` and ask the solver a question like:
-> "Find the sum of all integers x such that x^2 - 5x + 6 = 0."
-The solver will send this to the LLM, write a script to solve the polynomial, run it in the Jupyter sandbox, print the step-by-step stdout log, and extract the answer `\boxed{5}`!
+*Note: If the model weights path is not found locally, the solver automatically disables background vLLM process boots and communicates directly with your configured `OPENAI_BASE_URL` using standard completions.*

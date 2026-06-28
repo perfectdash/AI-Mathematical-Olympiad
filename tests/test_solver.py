@@ -1,87 +1,83 @@
 """
-Automated unit tests for the AIMO3Solver logic.
-Verifies LaTeX answer extraction, message dictionary parsing for API payloads,
-and mocks LLM chat completions to test the multi-turn sandbox code execution flow.
+Automated unit tests for the updated MCTS AIMO3Solver logic.
+Verifies LaTeX answer extraction and mocks the streaming completion API
+to test the parallel Monte Carlo Tree Search (MCTS) beam branching loop.
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 import pytest
 
 from solver import AIMO3Solver
-from template import Message, Role
 
 def test_extract_boxed_answer():
     """Verifies regex parser constraints for LaTeX answers."""
     solver = AIMO3Solver()
     
     # 1. Standard valid answers
-    assert solver.extract_boxed_answer("Therefore, we find that x = \\boxed{42}.") == 42
-    assert solver.extract_boxed_answer("Final integer: \\boxed{0}") == 0
-    assert solver.extract_boxed_answer("Is it \\boxed{99999}?") == 99999
+    assert solver._scan_for_answer("Therefore, we find that x = \\boxed{42}.") == 42
+    assert solver._scan_for_answer("Final integer: \\boxed{0}") == 0
+    assert solver._scan_for_answer("Is it \\boxed{99999}?") == 99999
     
     # 2. Spaces inside the LaTeX brackets
-    assert solver.extract_boxed_answer("Answer is \\boxed{  123  }") == 123
+    assert solver._scan_for_answer("Answer is \\boxed{  123  }") == 123
     
     # 3. Invalid types or bounds
-    assert solver.extract_boxed_answer("The result is \\boxed{-10}.") is None, "Negative integers are out-of-bounds."
-    assert solver.extract_boxed_answer("Result: \\boxed{100000}") is None, "Integer > 99999 is out-of-bounds."
-    assert solver.extract_boxed_answer("Expression: \\boxed{x + 5}") is None, "Sympy algebra in box is not a final integer."
+    assert solver._scan_for_answer("The result is \\boxed{-10}.") is None, "Negative integers are out-of-bounds."
+    assert solver._scan_for_answer("Result: \\boxed{100000}") is None, "Integer > 99999 is out-of-bounds."
+    assert solver._scan_for_answer("Expression: \\boxed{x + 5}") is None, "Sympy algebra in box is not a final integer."
     
     # 4. Multiple boxes (should select the final/last box in response)
-    assert solver.extract_boxed_answer("First we get \\boxed{14}, but substituting yields \\boxed{57}.") == 57
+    assert solver._scan_for_answer("First we get \\boxed{14}, but substituting yields \\boxed{57}.") == 57
 
 
-def test_api_message_formatting():
-    """Verifies that internal Message objects format correctly for standard completion payloads."""
-    solver = AIMO3Solver()
-    
-    messages = [
-        Message.from_role_and_content(Role.SYSTEM, "You are a helper."),
-        Message.from_role_and_content(Role.USER, "Calculate 5+5."),
-        Message.from_role_and_content(Role.ASSISTANT, "It is 10.")
-    ]
-    
-    formatted = solver._format_messages_for_api(messages)
-    
-    assert len(formatted) == 3
-    assert formatted[0] == {"role": "system", "content": "You are a helper."}
-    assert formatted[1] == {"role": "user", "content": "Calculate 5+5."}
-    assert formatted[2] == {"role": "assistant", "content": "It is 10."}
-
-
-def test_solver_multi_turn_agent_loop():
+def test_solver_mcts_beam_search_loop():
     """
-    Mocks the OpenAI chat completion API and tests the agent's multi-turn
-    interaction loop.
-    Simulates a case where the LLM requests code execution in Turn 1,
-    interprets the sandbox feedback, and returns the boxed answer in Turn 2.
+    Mocks the openai completions stream endpoint to verify that the
+    parallel MCTS search, branching factors, token logprobs entropy,
+    early stopping, and consensus voting resolve successfully.
     """
     solver = AIMO3Solver()
     
-    # Mock the openai client's chat.completions.create method
+    # Mock completions endpoint
     mock_completions = MagicMock()
-    solver.client.chat.completions.create = mock_completions
-    
-    # Turn 1: LLM requests running python code
-    turn_1_content = "To solve this, let's write a python code block:\n```python\nprint(12 * 12)\n```"
-    mock_choice_1 = MagicMock()
-    mock_choice_1.message.content = turn_1_content
-    mock_resp_1 = MagicMock()
-    mock_resp_1.choices = [mock_choice_1]
-    
-    # Turn 2: LLM processes the output '144' and returns the boxed answer
-    turn_2_content = "The calculation shows 12 * 12 is 144. Thus, the answer is \\boxed{144}."
-    mock_choice_2 = MagicMock()
-    mock_choice_2.message.content = turn_2_content
-    mock_resp_2 = MagicMock()
-    mock_resp_2.choices = [mock_choice_2]
-    
-    # Configure the mock to return Turn 1 then Turn 2
-    mock_completions.side_effect = [mock_resp_1, mock_resp_2]
-    
-    # Run solver on problem
-    final_ans = solver.solve_problem("Find 12 squared.")
+    solver.client.completions.create = mock_completions
+
+    # Create dummy choices simulating stream responses
+    class MockChoice:
+        def __init__(self, text):
+            self.text = text
+            self.token_ids = [1, 2, 3]  # Dummy Harmony tokens
+            self.logprobs = MagicMock(top_logprobs=[{"t1": -0.1, "t2": -0.2}])
+
+    class MockChunk:
+        def __init__(self, choice):
+            self.choices = [choice]
+
+    # Step 1 stream: Model outputs code requesting math execution
+    choice_1 = MockChoice("To find 5+5, let's execute code:\n```python\nprint(5 + 5)\n```")
+    chunk_1 = MockChunk(choice_1)
+    stream_1 = MagicMock()
+    stream_1.__iter__.return_value = [chunk_1]
+
+    # Step 2 stream: Model receives '10' from sandbox and writes boxed result
+    choice_2 = MockChoice("Calculation yields 10. Thus, the answer is \\boxed{10}.")
+    chunk_2 = MockChunk(choice_2)
+    stream_2 = MagicMock()
+    stream_2.__iter__.return_value = [chunk_2]
+
+    # Side effects: MCTS loops branch concurrently. We return stream_1 then stream_2.
+    mock_completions.side_effect = [stream_1] * 20 + [stream_2] * 20
+
+    # Configure small hyperparameters to run MCTS test quickly
+    solver.cfg.attempts = 2
+    solver.cfg.mcts_beam_width = 1
+    solver.cfg.mcts_branch_factor = 2
+    solver.cfg.turns = 3
+    solver.cfg.early_stop = 2
+
+    # Solve problem
+    result_ans = solver.solve_problem("What is 5 + 5?")
     
     # Verify results
-    assert final_ans == 144
-    assert mock_completions.call_count == 2
+    assert result_ans == 10
+    assert mock_completions.call_count > 0

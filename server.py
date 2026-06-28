@@ -2,11 +2,13 @@
 Submission and evaluation server interface for the AIMO-3 competition.
 Integrates with `kaggle_evaluation.aimo_3_inference_server` for official scoring,
 and provides an offline mock runner for local testing and debugging.
+Handles clean teardown of background vLLM processes via atexit.
 """
 
 import os
 import sys
 import gc
+import atexit
 import logging
 from typing import Optional
 
@@ -24,6 +26,18 @@ logger = logging.getLogger(__name__)
 
 # Initialize global solver
 solver = AIMO3Solver(CFG)
+
+# Register atexit handler to ensure vLLM and Jupyter kernel subprocesses are always reaped
+def cleanup_solver():
+    logger.info("Cleaning up background solver processes and Jupyter kernels...")
+    try:
+        # Call explicit solver cleanup
+        solver.__del__()
+    except Exception as e:
+        logger.error(f"Error during shutdown: {e}")
+
+atexit.register(cleanup_solver)
+
 
 def predict(id_: pl.DataFrame, question: pl.DataFrame, answer: Optional[pl.DataFrame] = None) -> pl.DataFrame:
     """
@@ -50,7 +64,7 @@ def predict(id_: pl.DataFrame, question: pl.DataFrame, answer: Optional[pl.DataF
     try:
         final_answer = solver.solve_problem(question_text)
     except Exception as e:
-        logger.error(f"Prediction crash: {e}")
+        logger.error(f"Prediction crash: {e}", exc_info=True)
         final_answer = 0
     finally:
         # Force garbage collection to free CUDA and system memory between problems
@@ -77,16 +91,13 @@ def main():
         )
 
     if HAS_KAGGLE_SERVER:
-        # Official Kaggle evaluation setup
         logger.info("Initializing official AIMO-3 Inference Server...")
         inference_server = kaggle_evaluation.aimo_3_inference_server.AIMO3InferenceServer(predict)
         
         if os.getenv('KAGGLE_IS_COMPETITION_RERUN'):
-            # The Kaggle system sets KAGGLE_IS_COMPETITION_RERUN=1 during actual submission scoring
             logger.info("Competition rerun environment detected. Serving online predictions...")
             inference_server.serve()
         else:
-            # Runs local verification loop in Kaggle using default test data if not in a rerun
             logger.info("Competition sandbox detected. Running local gateway test...")
             test_csv_path = '/kaggle/input/ai-mathematical-olympiad-progress-prize-3/test.csv'
             if os.path.exists(test_csv_path):
@@ -122,7 +133,6 @@ def main():
                 df = pl.read_csv(csv_path)
                 # Verify columns exist
                 if "id" not in df.columns or "problem" not in df.columns:
-                    # Try fallback for "question"
                     if "question" in df.columns:
                         df = df.rename({"question": "problem"})
                     else:

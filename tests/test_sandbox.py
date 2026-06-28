@@ -80,3 +80,28 @@ def test_sandbox_execution_timeout():
         assert res_revived.strip() == "I am alive", "Sandbox failed to recover after interrupt."
     finally:
         sandbox.close()
+
+def test_sandbox_reset():
+    """Verifies that reset clears variables but keeps pre-imported math libraries."""
+    sandbox = AIMO3Sandbox(timeout=5.0)
+    try:
+        # Define a variable
+        sandbox.execute("temp_var = 12345")
+        
+        # Verify it exists
+        res = sandbox.execute("print(temp_var)")
+        assert res.strip() == "12345"
+        
+        # Reset the sandbox namespace
+        sandbox.reset()
+        
+        # Verify the variable is deleted (raises NameError)
+        res_after = sandbox.execute("print(temp_var)")
+        assert "[ERROR]" in res_after
+        assert "NameError" in res_after
+        
+        # Verify standard math pre-imports still work after reset
+        res_math = sandbox.execute("print(math.sqrt(25))")
+        assert "5.0" in res_math
+    finally:
+        sandbox.close()
